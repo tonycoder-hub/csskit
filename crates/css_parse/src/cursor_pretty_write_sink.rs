@@ -17,6 +17,10 @@ pub struct CursorPrettyWriteSink<'a, T: SourceCursorSink<'a>> {
 	expand_tab: Option<u8>,
 	quotes: QuoteStyle,
 	unclosed: Option<&'static str>,
+	/// The bracket depth inside a custom property value, or `None` outside one. A custom property value can hold any
+	/// tokens, including `{}` blocks, so its tokens are written without added newlines or indentation.
+	custom_value_depth: Option<u32>,
+	last_in_custom_value: bool,
 }
 
 const SPACE_AFTER_KINDSET: KindSet = KindSet::new(&[Kind::Comma]);
@@ -37,6 +41,8 @@ impl<'a, T: SourceCursorSink<'a>> CursorPrettyWriteSink<'a, T> {
 			expand_tab,
 			quotes,
 			unclosed: None,
+			custom_value_depth: None,
+			last_in_custom_value: false,
 		}
 	}
 
@@ -66,9 +72,25 @@ impl<'a, T: SourceCursorSink<'a>> CursorPrettyWriteSink<'a, T> {
 		)
 	}
 
+	fn update_custom_value_depth(&mut self, token: Token) {
+		self.custom_value_depth = match (self.custom_value_depth, token.kind()) {
+			(None, Kind::Colon) if self.last_token.is_some_and(|last| last.is_dashed_ident()) => Some(0),
+			(None, _) => None,
+			(Some(0), Kind::Semicolon | Kind::RightCurly | Kind::RightParen | Kind::RightSquare) => None,
+			(Some(depth), Kind::LeftCurly | Kind::LeftParen | Kind::LeftSquare | Kind::Function) => Some(depth + 1),
+			(Some(depth), Kind::RightCurly | Kind::RightParen | Kind::RightSquare) => Some(depth - 1),
+			(depth, _) => depth,
+		};
+	}
+
 	fn write(&mut self, c: SourceCursor<'a>) {
 		let token = c.token();
-		if token == INCREASE_INDENT_LEVEL_KINDSET {
+		let was_in_custom_value = self.custom_value_depth.is_some();
+		self.update_custom_value_depth(token);
+		let in_custom_value = was_in_custom_value && self.custom_value_depth.is_some();
+		if in_custom_value {
+			// Indentation is left unchanged within a custom property value.
+		} else if token == INCREASE_INDENT_LEVEL_KINDSET {
 			self.indent_level += 1;
 		} else if token == DECREASE_INDENT_LEVEL_KINDSET && self.indent_level > 0 {
 			self.indent_level -= 1;
@@ -92,10 +114,11 @@ impl<'a, T: SourceCursorSink<'a>> CursorPrettyWriteSink<'a, T> {
 			if last_needs_newline && token == Kind::Whitespace {
 				return;
 			}
-			if Self::newline_after(last, token) || last_needs_newline {
+			let newline_after = !self.last_in_custom_value && Self::newline_after(last, token);
+			if newline_after || last_needs_newline {
 				self.sink.append(if self.after_escaped_cr { SourceCursor::FORM_FEED } else { SourceCursor::NEWLINE });
 			}
-			if Self::newline_after(last, token)
+			if newline_after
 				|| last_needs_newline
 				|| last == Kind::Whitespace && last.whitespace_style() == Whitespace::Newline
 			{
@@ -107,11 +130,16 @@ impl<'a, T: SourceCursorSink<'a>> CursorPrettyWriteSink<'a, T> {
 				for _ in 0..count {
 					self.sink.append(c);
 				}
+			} else if in_custom_value {
+				if last.needs_separator_for(token) {
+					self.sink.append(SourceCursor::SPACE);
+				}
 			} else if self.space_before(last, token) || Self::space_after(last, token) {
 				self.sink.append(SourceCursor::SPACE);
 			}
 		}
 		self.last_token = Some(token);
+		self.last_in_custom_value = in_custom_value;
 		self.after_percentage = c.is_percentage();
 		self.after_escaped_cr = token == Kind::BadString && c.source().ends_with('\r');
 		if c.token() == Kind::String && self.quotes.as_char().is_none_or(|q| !c.source().contains(q)) {
@@ -172,6 +200,27 @@ mod test {
 			r#"
 foo {
 	bar: baz();
+}
+"#
+		);
+	}
+
+	#[test]
+	fn test_custom_property_value_with_curlies() {
+		assert_format!(
+			"div{--foo:hover{color:red}zoom:2;}",
+			r#"
+div {
+	--foo:hover{color:red}zoom:2;
+}
+"#
+		);
+		assert_format!(
+			"div{--foo:{a:b;c:d};color:red;}",
+			r#"
+div {
+	--foo:{a:b;c:d};
+	color:red;
 }
 "#
 		);
