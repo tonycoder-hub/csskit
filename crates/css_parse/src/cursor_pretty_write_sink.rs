@@ -74,7 +74,11 @@ impl<'a, T: SourceCursorSink<'a>> CursorPrettyWriteSink<'a, T> {
 
 	fn update_custom_value_depth(&mut self, token: Token) {
 		self.custom_value_depth = match (self.custom_value_depth, token.kind()) {
-			(None, Kind::Colon) if self.last_token.is_some_and(|last| last.is_dashed_ident()) => Some(0),
+			(None, Kind::Colon)
+				if self.last_token.is_some_and(|last| last == Kind::Ident && last.is_dashed_ident()) =>
+			{
+				Some(0)
+			}
 			(None, _) => None,
 			(Some(0), Kind::Semicolon | Kind::RightCurly | Kind::RightParen | Kind::RightSquare) => None,
 			(Some(depth), Kind::LeftCurly | Kind::LeftParen | Kind::LeftSquare | Kind::Function) => Some(depth + 1),
@@ -224,6 +228,11 @@ div {
 }
 "#
 		);
+	}
+
+	#[test]
+	fn test_colon_after_non_ident() {
+		assert_format!("*:hover{a:b}", "*:hover {\n\ta:b}");
 	}
 
 	#[test]
